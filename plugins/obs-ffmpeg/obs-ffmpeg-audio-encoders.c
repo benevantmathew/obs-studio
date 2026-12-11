@@ -97,6 +97,18 @@ static const char *flac_getname(void *unused)
 	return obs_module_text("FFmpegFLAC");
 }
 
+static const char *flac24_getname(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return obs_module_text("FFmpegFLAC24Bit");
+}
+
+static const char *flac32_getname(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return obs_module_text("FFmpegFLAC32Bit");
+}
+
 static void enc_destroy(void *data)
 {
 	struct enc_encoder *enc = data;
@@ -171,7 +183,7 @@ static void init_sizes(struct enc_encoder *enc, audio_t *audio)
 #endif
 
 static void *enc_create(obs_data_t *settings, obs_encoder_t *encoder, const char *type, const char *alt,
-			enum AVSampleFormat sample_format)
+			enum AVSampleFormat sample_format, int bits_per_raw_sample)
 {
 	struct enc_encoder *enc;
 	int bitrate = (int)obs_data_get_int(settings, "bitrate");
@@ -294,6 +306,16 @@ static void *enc_create(obs_data_t *settings, obs_encoder_t *encoder, const char
 	/* enable experimental FFmpeg encoder if the only one available */
 	enc->context->strict_std_compliance = -2;
 
+	/* Force a specific raw bit depth when requested (0 = leave it to the
+	 * encoder's own default). Needed for flac24_create(): FFmpeg's flac
+	 * encoder would otherwise use the full width of the given sample_fmt
+	 * once strict_std_compliance is relaxed above (AV_SAMPLE_FMT_S32 ->
+	 * real 32-bit output, confirmed via avcodec_open2()+STREAMINFO probe),
+	 * so an explicit bits_per_raw_sample is required to actually pin it
+	 * to 24-bit instead. */
+	if (bits_per_raw_sample)
+		enc->context->bits_per_raw_sample = bits_per_raw_sample;
+
 	enc->context->flags = AV_CODEC_FLAG_GLOBAL_HEADER;
 
 	if (initialize_codec(enc))
@@ -306,37 +328,74 @@ fail:
 
 static void *aac_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "aac", NULL, AV_SAMPLE_FMT_NONE);
+	return enc_create(settings, encoder, "aac", NULL, AV_SAMPLE_FMT_NONE, 0);
 }
 
 static void *opus_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "libopus", "opus", AV_SAMPLE_FMT_FLT);
+	return enc_create(settings, encoder, "libopus", "opus", AV_SAMPLE_FMT_FLT, 0);
 }
 
 static void *pcm_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "pcm_s16le", NULL, AV_SAMPLE_FMT_NONE);
+	return enc_create(settings, encoder, "pcm_s16le", NULL, AV_SAMPLE_FMT_NONE, 0);
 }
 
 static void *pcm24_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "pcm_s24le", NULL, AV_SAMPLE_FMT_NONE);
+	return enc_create(settings, encoder, "pcm_s24le", NULL, AV_SAMPLE_FMT_NONE, 0);
 }
 
 static void *pcm32_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "pcm_f32le", NULL, AV_SAMPLE_FMT_NONE);
+	return enc_create(settings, encoder, "pcm_f32le", NULL, AV_SAMPLE_FMT_NONE, 0);
 }
 
 static void *alac_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "alac", NULL, AV_SAMPLE_FMT_S32P);
+	return enc_create(settings, encoder, "alac", NULL, AV_SAMPLE_FMT_S32P, 0);
 }
 
 static void *flac_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	return enc_create(settings, encoder, "flac", NULL, AV_SAMPLE_FMT_S16);
+	return enc_create(settings, encoder, "flac", NULL, AV_SAMPLE_FMT_S16, 0);
+}
+
+static void *flac24_create(obs_data_t *settings, obs_encoder_t *encoder)
+{
+	/* True 24-bit FLAC. FFmpeg's flac encoder, with strict_std_compliance
+	 * left at its own default, clamps AV_SAMPLE_FMT_S32 input down to
+	 * 24-bit raw precision in its STREAMINFO -- but enc_create() above
+	 * unconditionally relaxes strict_std_compliance to -2 (experimental)
+	 * for every FFmpeg-based OBS encoder, which lifts that clamp and lets
+	 * the encoder use the full 32-bit width instead (confirmed directly:
+	 * an isolated avcodec_open2() call with strict_std_compliance=-2 and
+	 * no explicit bits_per_raw_sample produces a real 32-bit STREAMINFO,
+	 * not 24-bit). So an explicit bits_per_raw_sample=24 override is
+	 * required here to actually get genuine 24-bit output -- see
+	 * flac32_create() below for the (also legitimate, separately exposed)
+	 * 32-bit variant that results when this override is left off. */
+	return enc_create(settings, encoder, "flac", NULL, AV_SAMPLE_FMT_S32, 24);
+}
+
+static void *flac32_create(obs_data_t *settings, obs_encoder_t *encoder)
+{
+	/* Separate 32-bit FLAC encoder, alongside the 16-bit (flac_create())
+	 * and 24-bit (flac24_create()) ones above, mirroring how
+	 * pcm_create()/pcm24_create()/pcm32_create() each have their own
+	 * bit-depth-specific _create() + encoder_info.
+	 *
+	 * FFmpeg's native flac encoder only supports interleaved s16 or s32
+	 * sample formats (see avcodec_get_supported_config() for "flac").
+	 * With no explicit bits_per_raw_sample override, and with
+	 * strict_std_compliance relaxed to -2 by enc_create() above, feeding
+	 * it AV_SAMPLE_FMT_S32 produces genuine full-width 32-bit FLAC
+	 * (confirmed via a direct avcodec_open2() + STREAMINFO probe, and via
+	 * metaflac --show-bps on a real OBS recording). The alac_create()
+	 * encoder above exercises this same S32(P) sample-format path
+	 * successfully for 24-bit ALAC, which is why no other plumbing
+	 * changes were needed to support this encoder either. */
+	return enc_create(settings, encoder, "flac", NULL, AV_SAMPLE_FMT_S32, 0);
 }
 
 static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bool *received_packet)
@@ -555,6 +614,36 @@ struct obs_encoder_info flac_encoder_info = {
 	.codec = "flac",
 	.get_name = flac_getname,
 	.create = flac_create,
+	.destroy = enc_destroy,
+	.encode = enc_encode,
+	.get_frame_size = enc_frame_size,
+	.get_defaults = enc_defaults,
+	.get_properties = enc_properties,
+	.get_extra_data = enc_extra_data,
+	.get_audio_info = enc_audio_info,
+};
+
+struct obs_encoder_info flac24_encoder_info = {
+	.id = "ffmpeg_flac24",
+	.type = OBS_ENCODER_AUDIO,
+	.codec = "flac",
+	.get_name = flac24_getname,
+	.create = flac24_create,
+	.destroy = enc_destroy,
+	.encode = enc_encode,
+	.get_frame_size = enc_frame_size,
+	.get_defaults = enc_defaults,
+	.get_properties = enc_properties,
+	.get_extra_data = enc_extra_data,
+	.get_audio_info = enc_audio_info,
+};
+
+struct obs_encoder_info flac32_encoder_info = {
+	.id = "ffmpeg_flac32",
+	.type = OBS_ENCODER_AUDIO,
+	.codec = "flac",
+	.get_name = flac32_getname,
+	.create = flac32_create,
 	.destroy = enc_destroy,
 	.encode = enc_encode,
 	.get_frame_size = enc_frame_size,
